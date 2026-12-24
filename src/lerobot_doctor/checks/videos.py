@@ -30,7 +30,14 @@ def _probe_video(path: Path, count_frames_if_needed: bool = False) -> dict:
             can_decode = True
             break
 
+        duration = None
+        if stream.duration is not None and stream.time_base is not None:
+            duration = float(stream.duration * stream.time_base)
+        elif container.duration is not None:
+            duration = container.duration / av.time_base
+
         info = {
+            "duration": duration,
             "fps": float(stream.average_rate) if stream.average_rate else None,
             "width": int(stream.width or 0),
             "height": int(stream.height or 0),
@@ -122,6 +129,11 @@ def _check_video_feature(
     fps_mismatches = []
     resolution_mismatches = []
     frame_count_mismatches = []
+    span_mismatches = []  # (ep, span_s, expected_s)
+    layout_gaps = []  # (relpath, ep, expected_from, actual_from)
+    past_end = []  # (relpath, [eps], duration)
+    # Half a frame: real v3 metadata matches length / fps to well under a microsecond.
+    tol = 0.5 / fps if fps else None
 
     for ep_meta in dataset.episodes_meta:
         ep_idx = ep_meta.episode_index
@@ -155,8 +167,17 @@ def _check_video_feature(
             missing_videos.append(ep_idx)
             continue
 
-        group = video_groups.setdefault(full_path, {"episodes": [], "expected_frames": 0})
+        group = video_groups.setdefault(full_path, {"episodes": [], "expected_frames": 0, "spans": []})
         group["episodes"].append(ep_idx)
+
+        from_ts = ep_meta.raw.get(f"videos/{feat_name}/from_timestamp")
+        to_ts = ep_meta.raw.get(f"videos/{feat_name}/to_timestamp")
+        if from_ts is not None and to_ts is not None and tol:
+            group["spans"].append((float(from_ts), float(to_ts), ep_idx))
+            # An episode's video span must cover exactly its frames. If it doesn't, frames are
+            # read from the wrong time without any decode error.
+            if ep_meta.length and abs((to_ts - from_ts) - ep_meta.length / fps) > tol:
+                span_mismatches.append((ep_idx, to_ts - from_ts, ep_meta.length / fps))
         if ep_meta.length:
             group["expected_frames"] += int(ep_meta.length)
         elif fps:
@@ -164,6 +185,16 @@ def _check_video_feature(
             to_ts = ep_meta.raw.get(f"videos/{feat_name}/to_timestamp")
             if from_ts is not None and to_ts is not None:
                 group["expected_frames"] += round((to_ts - from_ts) * fps)
+
+    # Episodes sharing a v3 file are stored back to back from t=0. A gap or overlap means some
+    # episode points at another episode's frames (e.g. an episode filed under the previous file).
+    if tol:
+        for full_path, group in video_groups.items():
+            expected_from = 0.0
+            for from_ts, to_ts, ep_idx in sorted(group["spans"]):
+                if abs(from_ts - expected_from) > tol:
+                    layout_gaps.append((str(full_path.relative_to(root)), ep_idx, expected_from, from_ts))
+                expected_from = to_ts
 
     checked = 0
     for full_path, group in sorted(video_groups.items(), key=lambda item: str(item[0])):
@@ -203,6 +234,12 @@ def _check_video_feature(
                     expected_frames,
                     len(episodes),
                 ))
+
+            # Episodes whose span ends past the end of the file can't be read at all.
+            if tol and probe.get("duration"):
+                beyond = [ep for _, to_ts, ep in group["spans"] if to_ts > probe["duration"] + tol]
+                if beyond:
+                    past_end.append((str(full_path.relative_to(root)), beyond, probe["duration"]))
 
             # Try decoding first frame to check for corruption.
             if not probe["can_decode"]:
@@ -246,6 +283,35 @@ def _check_video_feature(
             result.warn(f"{feat_name}: {relpath} resolution {w}x{h} doesn't match shape {expected}")
         if hidden:
             result.warn(f"{feat_name}: ...and {hidden} more video(s) with resolution mismatch")
+
+    if span_mismatches:
+        eps = [ep for ep, _, _ in span_mismatches]
+        ep, span, expected = span_mismatches[0]
+        result.fail(
+            f"{feat_name}: {len(eps)} episode(s) whose video span doesn't match their length "
+            f"(e.g. episode {ep}: {span:.3f}s of video for {expected:.3f}s of frames), frames will be "
+            f"read from the wrong time: episodes {preview(eps, 5, dataset.no_aggregate)}"
+        )
+
+    if past_end:
+        shown, hidden = head(past_end, 3, dataset.no_aggregate)
+        for relpath, eps, duration in shown:
+            result.fail(
+                f"{feat_name}: {relpath} is {duration:.3f}s long but episode(s) {eps} end after that "
+                f"and can't be decoded"
+            )
+        if hidden:
+            result.fail(f"{feat_name}: ...and {hidden} more video(s) with episodes past the end")
+
+    if layout_gaps:
+        shown, hidden = head(layout_gaps, 3, dataset.no_aggregate)
+        for relpath, ep, expected_from, actual_from in shown:
+            result.warn(
+                f"{feat_name}: {relpath}: episode {ep} starts at {actual_from:.3f}s, expected "
+                f"{expected_from:.3f}s (gap or overlap with the previous episode in the file)"
+            )
+        if hidden:
+            result.warn(f"{feat_name}: ...and {hidden} more episode(s) with a gap or overlap")
 
     if frame_count_mismatches:
         shown, hidden = head(frame_count_mismatches, 3, dataset.no_aggregate)
